@@ -67,7 +67,9 @@ from astropy.wcs import WCS
 from .io_readers import FiberSet
 from .geometry import pixel_area_arcsec2
 from .kernels import splat_cube, ivar_through_A, neff_from_A, coverage_from_A
-from .projection import prepare_grid, coverage_plateau
+from .projection import (prepare_grid, coverage_plateau, make_mask,
+                         mask_header_cards)
+from .kernels import bad_fraction
 
 # The LVM instrument facts now live in constants.py so that cube_build and
 # mapcat_build cannot disagree about them. Re-exported here because callers
@@ -85,6 +87,8 @@ def build_map(
     kernel_mode: str = "gauss",
     wcs_strategy: str = "fit", # "fit" or "none"
     max_dropped_frac: float = 0.02,
+    beta_max: float = 0.2,
+    min_cov: float = 0.5,
 ) -> Dict[str, Any]:
     """
     Build flux-conserving emission-line maps from a FiberSet
@@ -118,6 +122,15 @@ def build_map(
     max_dropped_frac : float
         Forwarded to build_projection_A: refuse to build if more than this
         fraction of fibers would have their flux discarded.
+    beta_max : float
+        Flag a pixel BADFRAC (MASK bit 2) on a plane when more than this
+        fraction of its kernel weight came from bad inputs there -- NaN or
+        zero-ivar values in otherwise good fibres. Default 0.2: below it the
+        pixel is short by a known, small share; above it, it is unreliable.
+    min_cov : float
+        Flag LOWCOV (MASK bit 1) where coverage_norm is below this.
+        plotting.good_pixels re-cuts on coverage at plot time, so this only
+        records the build-time choice in the file.
 
     Returns
     -------
@@ -144,6 +157,11 @@ def build_map(
         "pixel_size_arcsec" : echoed back, so save_map_to_fits can record it
         "fibercat" : per-fiber catalog from the reader (dict of (K,) arrays)
                      or None; written by save_map_to_fits as FIBERCAT
+        "beta" : bad-weight fraction per pixel and plane (see
+                     kernels.bad_fraction), same shape as the flux
+        "mask" : uint8 bit flags, same shape as the flux; constants.MASK_BITS
+                     (NOCOV, LOWCOV, BADFRAC, DONOTUSE)
+        "beta_max", "min_cov" : the thresholds the mask was built with
     """
 
     # Shared setup: scrub, grid, A, WCS2D -- identical to what build_cube
@@ -202,10 +220,18 @@ def build_map(
         coverage_norm = (coverage / cov_plateau if np.isfinite(cov_plateau)
                          else np.zeros_like(coverage))
 
+    # Bad-weight fraction and the MASK. For a map the "bad inputs" are
+    # mostly failed line fits: a fibre whose DAP flux for this line is NaN
+    # or has no positive error. Maps are a few planes, so beta is kept.
+    beta = bad_fraction(A, g["bad"], coverage, ny=ny, nx=nx)
+    mask = make_mask(beta, coverage_norm, inside,
+                     beta_max=beta_max, min_cov=min_cov)
+
     # L=1 for a single emission line
     if map_cube.shape[0] == 1:
         emap = map_cube[0]          # (ny, nx)
         eivar = ivar_cube[0]    # (ny, nx)
+        beta, mask = beta[0], mask[0]
     else:
         # if multiple lines are given
         emap = map_cube
@@ -221,6 +247,10 @@ def build_map(
     return dict(
         map=emap,
         ivar=eivar,
+        beta=beta,
+        mask=mask,
+        beta_max=float(beta_max),
+        min_cov=float(min_cov),
         neff=neff,
         coverage=coverage,
         coverage_norm=coverage_norm,
@@ -720,6 +750,23 @@ def save_map_to_fits(
         hdus.append(fits.ImageHDU(np.asarray(coverage, float).astype("f4"),
                                   header=aux_hdr, name="COVERAGE"))
 
+    # Per-pixel quality bits, same shape as FLUX. Kinematic results carry
+    # none and get none.
+    mask = result.get("mask")
+    if mask is not None:
+        mk = np.asarray(mask, np.uint8)
+        if mk.ndim == 2:
+            mk = mk[None, ...]
+        if mk.shape != M.shape:
+            raise ValueError(f"mask shape {mk.shape} != map shape {M.shape}")
+        mask_hdr = aux_hdr.copy()
+        for k, v, c in mask_header_cards(result.get("beta_max", 0.2),
+                                         result.get("min_cov", 0.5)):
+            mask_hdr[k] = (v, c)
+        mask_hdr.add_comment("Bit flags per pixel and line; 0 = good. Test "
+                             "with (MASK & 8) == 0 for 'usable'.")
+        hdus.append(fits.ImageHDU(mk, header=mask_hdr, name="MASK"))
+
     # Per-fiber catalog: one row per fiber that went into this map, in the
     # same order as the columns of A. Missing numeric values are stored as NaN.
     # Mask provenance: which source said which fibers were usable. Recorded
@@ -867,6 +914,9 @@ def read_map(
         "bunit"    : units string of "data"
         "header"   : header of the image HDU
         "fibercat" : astropy Table of the FIBERCAT extension, or None
+        "mask"     : uint8 bit flags, same shape as "data", or None for a
+                     file written before the MASK extension existed
+        "mask_header" : the MASK HDU's header (bit names, BETAMAX), or None
 
     Example
     -------
@@ -880,10 +930,15 @@ def read_map(
         data = np.asarray(hdul[hdu].data, float)
         ivar = np.asarray(hdul["IVAR"].data, float) if "IVAR" in hdul else None
         cat = Table.read(hdul["FIBERCAT"]) if "FIBERCAT" in hdul else None
+        # None for files written before the MASK extension existed.
+        mask = (np.asarray(hdul["MASK"].data, np.uint8)
+                if "MASK" in hdul else None)
+        mask_hdr = hdul["MASK"].header.copy() if "MASK" in hdul else None
     wcs2d = WCS(hdr).celestial
     if data.ndim == 3 and data.shape[0] == 1:
         data = data[0]
         ivar = ivar[0] if ivar is not None else None
+        mask = mask[0] if mask is not None else None
 
     if units not in ("surface_brightness", "flux_per_pixel"):
         raise ValueError(f"units must be 'surface_brightness' or 'flux_per_pixel', got {units!r}")
@@ -936,7 +991,8 @@ def read_map(
     except (OSError, KeyError):
         pass
 
-    return dict(data=data, ivar=ivar, wcs=wcs2d, bunit=bunit, header=hdr,
+    return dict(data=data, ivar=ivar, mask=mask, mask_header=mask_hdr,
+                wcs=wcs2d, bunit=bunit, header=hdr,
                 fibercat=cat, line_names=line_names,
                 wave=np.asarray(waves, float),
                 index=lambda name, _n=line_names: _plane_index(name, _n))

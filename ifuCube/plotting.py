@@ -46,7 +46,8 @@ __all__ = ["show_map", "show_planes", "show_fibers", "show_wave",
 # ---------------------------------------------------------------------------
 
 def good_pixels(result: Dict[str, Any], min_coverage: float = 0.5,
-                min_neff: Optional[float] = None) -> np.ndarray:
+                min_neff: Optional[float] = None,
+                plane: Optional[int] = None) -> np.ndarray:
     """
     The mask you actually want: inside the footprint AND well sampled.
 
@@ -74,11 +75,46 @@ def good_pixels(result: Dict[str, Any], min_coverage: float = 0.5,
         Additionally require this many effective fibres per pixel. Useful
         when you care about independence rather than sampling -- a pixel with
         neff ~ 1 carries one fibre's information however well covered it is.
+    plane : int, optional
+        For a multi-plane result (a cube, or a multi-line map), which plane's
+        MASK to apply. With no plane, a pixel must be clean on EVERY plane.
+        Ignored when the result has no mask or a 2D one.
 
     Returns
     -------
     (ny, nx) bool array, True where the pixel is usable.
+
+    The MASK extension
+    ------------------
+    When the result carries "mask" (build_map / build_cube, or read_map /
+    read_cube on a file that has a MASK HDU), pixels with NOCOV or BADFRAC
+    set are also removed. The LOWCOV bit is deliberately NOT used here: it
+    was fixed at build time with whatever min_cov was chosen then, and
+    honouring it would silently override a stricter min_coverage asked for
+    now. The coverage cut above is the live version of that bit. Only when
+    no coverage is available at all (a file read with read_map, which does
+    not return COVERAGE) does the mask's DONOTUSE bit stand in for it.
     """
+    from .constants import MASK_NOCOV, MASK_BADFRAC, MASK_DONOTUSE
+
+    mask = result.get("mask")
+    if mask is not None:
+        mask = np.asarray(mask)
+        if mask.ndim == 3:
+            if plane is not None:
+                mask = mask[plane]
+            else:
+                mask = np.bitwise_or.reduce(mask, axis=0)
+
+    have_cov = (result.get("coverage_norm") is not None
+                or result.get("coverage") is not None)
+    if not have_cov and mask is not None:
+        m = (mask & MASK_DONOTUSE) == 0
+        inside = result.get("inside")
+        if inside is not None:
+            m &= np.asarray(inside, bool)
+        return m
+
     cn = result.get("coverage_norm")
     if cn is None:
         cov = result.get("coverage")
@@ -108,6 +144,8 @@ def good_pixels(result: Dict[str, Any], min_coverage: float = 0.5,
         if neff is None:
             raise KeyError("min_neff given but result has no 'neff'")
         m &= np.asarray(neff, float) >= min_neff
+    if mask is not None:
+        m &= (mask & (MASK_NOCOV | MASK_BADFRAC)) == 0
     return m
 
 

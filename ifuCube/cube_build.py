@@ -85,7 +85,9 @@ from .io_readers import FiberSet
 from .geometry import make_wcs3d, pixel_area_arcsec2
 from .kernels import (splat_cube, ivar_through_A,   # noqa: F401 (re-export)
                       neff_from_A, coverage_from_A)
-from .projection import prepare_grid, coverage_plateau
+from .projection import (prepare_grid, coverage_plateau, spatial_mask_bits,
+                         mask_header_cards)
+from .constants import MASK_BADFRAC, MASK_DONOTUSE
 from .constants import LVM_FILL_FACTOR
 
 # splat_cube / ivar_through_A are imported for callers that still want the
@@ -103,6 +105,9 @@ def _project_chunked(
     dtype=np.float32,
     chunk_mb: float = 256.0,
     verbose: bool = True,
+    bad: Optional[np.ndarray] = None,
+    coverage: Optional[np.ndarray] = None,
+    beta_max: float = 0.2,
 ):
     """
     Forward-project flux and propagate IVAR, in wavelength chunks.
@@ -141,10 +146,18 @@ def _project_chunked(
     chunk_mb : float
         Target size of ONE temporary, in MB. Peak transient is roughly 3x
         this (the matmul result, the variance block, and its reciprocal).
+    bad, coverage, beta_max :
+        (K, L) bool from prepare_grid, (ny, nx) from coverage_from_A, and the
+        BADFRAC threshold. When `bad` is given, the bad-weight fraction
+        beta = (A @ bad) / coverage is computed chunk by chunk and only its
+        thresholded bit is kept: beta itself would be a third full-size
+        float cube, the bit is one byte per voxel.
 
     Returns
     -------
     cube, ivar_cube : (L, ny, nx) arrays of `dtype`
+    badfrac : (L, ny, nx) uint8 holding MASK_BADFRAC or 0, or None if `bad`
+        was not given
     """
     K, L = flux.shape
     P = ny * nx
@@ -170,6 +183,16 @@ def _project_chunked(
     cube_flat = cube.reshape(L, P)          # free view: cube is contiguous
     ivc_flat = ivc.reshape(L, P)
 
+    badfrac = None
+    if bad is not None:
+        if coverage is None:
+            raise ValueError("bad given without coverage")
+        bad = np.asarray(bad, bool)
+        badfrac = np.zeros((L, ny, nx), np.uint8)
+        bf_flat = badfrac.reshape(L, P)
+        cov_col = np.asarray(coverage, float).reshape(P, 1)
+        cov_ok = cov_col > 0
+
     if verbose:
         n_chunks = int(np.ceil(L / chunk))
         print(f"[cube] {L} planes in {n_chunks} chunk(s) of {chunk}, "
@@ -182,12 +205,15 @@ def _project_chunked(
 
         cube_flat[sl] = (A_w @ flux[:, sl]).T
 
-        # var_in is (K, c) and tiny next to (P, c); inf marks "no information",
-        # and clipping keeps a legitimately huge variance from overflowing to
-        # inf in float32, which would silently become ivar = 0.
+        # var_in is (K, c) and tiny next to (P, c). A value with no
+        # information (ivar <= 0, flux already zeroed by prepare_grid) adds 0
+        # to the variance sum, as it adds 0 to the flux sum -- see
+        # kernels.ivar_through_A for why this is no longer inf. Clipping
+        # keeps a legitimately huge variance from overflowing to inf in
+        # float32, which would silently become ivar = 0.
         with np.errstate(divide="ignore", invalid="ignore"):
             iv = ivar[:, sl]
-            var_in = np.where(iv > 0, 1.0 / np.where(iv > 0, iv, 1.0), np.inf)
+            var_in = np.where(iv > 0, 1.0 / np.where(iv > 0, iv, 1.0), 0.0)
         np.clip(var_in, None, big, out=var_in, where=np.isfinite(var_in))
 
         Var = A2_w @ var_in                 # (P, c)
@@ -196,7 +222,17 @@ def _project_chunked(
         Var[~np.isfinite(Var)] = 0.0        # the 1/0 case: no contributing fiber
         ivc_flat[sl] = Var.T
 
-    return cube, ivc
+        # Bad-weight fraction for this chunk, thresholded straight to the bit.
+        # Most chunks of a clean exposure have no bad values at all, so the
+        # extra matmul is skipped for them.
+        if badfrac is not None:
+            b = bad[:, sl]
+            if b.any():
+                w_bad = A_w @ b.astype(dtype)                    # (P, c)
+                over = cov_ok & (w_bad > beta_max * cov_col)     # beta > max
+                bf_flat[sl] = (over.T * MASK_BADFRAC).astype(np.uint8)
+
+    return cube, ivc, badfrac
 
 def build_cube(
     fibers: FiberSet,
@@ -210,6 +246,8 @@ def build_cube(
     dtype=np.float32,
     chunk_mb: float = 256.0,
     verbose: bool = True,
+    beta_max: float = 0.2,
+    min_cov: float = 0.5,
 ) -> Dict[str, Any]:
     """
     Build a 3D flux-conserving cube from FiberSet
@@ -252,12 +290,26 @@ def build_cube(
         machine; it does not change the result, only the peak memory.
     verbose : bool
         Print the chunk plan and the resulting array sizes.
+    beta_max : float
+        Flag a pixel BADFRAC (MASK bit 2) on a plane when more than this
+        fraction of its kernel weight came from bad inputs there -- NaN or
+        zero-ivar values in otherwise good fibres. Default 0.2: below it the
+        pixel is short by a known, small share; above it, it is unreliable.
+    min_cov : float
+        Flag LOWCOV (MASK bit 1) where coverage_norm is below this.
+        plotting.good_pixels re-cuts on coverage at plot time, so this only
+        records the build-time choice in the file.
 
     Returns
     -------
     results : dict with keys
         "cube" : (L, ny, nx) flux cube
         "ivar" : same shape, inverse variance cube
+        "mask" : (L, ny, nx) uint8 bit flags; constants.MASK_BITS. (No
+                 "beta" here, unlike build_map: a float beta cube would be
+                 as large as the flux cube, so only its thresholded bit is
+                 kept.)
+        "beta_max", "min_cov" : the thresholds the mask was built with
         "neff" : (ny, nx) effective number of fibers per pixel
         "coverage" : (ny, nx) summed kernel weight per pixel (row sums of A).
                      NOT a fraction: it sums to K over the whole grid, so it
@@ -300,15 +352,9 @@ def build_cube(
     xg, yg, inside = g["xg"], g["yg"], g["inside"]
     ny, nx, A = g["ny"], g["nx"], g["A"]
 
-    # 3+4) Forward projection and IVAR propagation, chunked over wavelength.
-    # Done together so each chunk of the spectra is touched once; see
-    # _project_chunked for why this is not just splat_cube + ivar_through_A.
-    cube, ivar_cube = _project_chunked(
-        flux, ivar, A, ny=ny, nx=nx,
-        dtype=dtype, chunk_mb=chunk_mb, verbose=verbose,
-    )
-
-    # 5) Neff + coverage, and the normalised coverage.
+    # 3) Neff + coverage, and the normalised coverage. Computed BEFORE the
+    # projection now, because the chunked projection needs coverage to turn
+    # the bad weight into a fraction.
     #
     # coverage_norm was missing from build_cube while build_map had it, so
     # the `coverage > 0.3` trap -- which masks the entire footprint, because
@@ -321,6 +367,20 @@ def build_cube(
         coverage_norm = (coverage / cov_plateau if np.isfinite(cov_plateau)
                          else np.zeros_like(coverage))
 
+    # 4+5) Forward projection, IVAR propagation and the BADFRAC bit, chunked
+    # over wavelength. Done together so each chunk of the spectra is touched
+    # once; see _project_chunked for why this is not just splat_cube +
+    # ivar_through_A.
+    cube, ivar_cube, mask = _project_chunked(
+        flux, ivar, A, ny=ny, nx=nx,
+        dtype=dtype, chunk_mb=chunk_mb, verbose=verbose,
+        bad=g["bad"], coverage=coverage, beta_max=beta_max,
+    )
+    # The spatial bits do not depend on wavelength: one (ny, nx) array,
+    # OR-ed into every plane by broadcasting, in place.
+    mask |= spatial_mask_bits(coverage_norm, inside, min_cov)
+    mask[mask != 0] |= MASK_DONOTUSE
+
     # 6) 3D WCS. The celestial part comes from prepare_grid; only the
     # spectral axis is cube-specific.
     wcs2d: Optional[WCS] = g["wcs2d"]
@@ -329,6 +389,9 @@ def build_cube(
     return dict(
         cube=cube,
         ivar=ivar_cube,
+        mask=mask,
+        beta_max=float(beta_max),
+        min_cov=float(min_cov),
         neff=neff,
         coverage=coverage,
         coverage_norm=coverage_norm,
@@ -369,6 +432,7 @@ def save_cube_to_fits(
         HDU 3 : NEFF (ny, nx)
         HDU 4 : WAVE (BinTable, column 'WAVE')
         HDU 5 : COVERAGE (ny, nx), if present
+        HDU 6 : MASK (L, ny, nx) uint8 bit flags, if present
 
     WCS is attached to FLUX (3D) and to the 2D auxiliary images.
     The WAVE table holds the exact wavelength grid; the CD3_3 in the header
@@ -532,6 +596,24 @@ def save_cube_to_fits(
         hdus.append(fits.ImageHDU(np.asarray(coverage, float).astype("f4"),
                                   header=aux_hdr, name="COVERAGE"))
 
+    # Per-voxel quality bits, uint8 (BITPIX 8): a quarter of the FLUX size.
+    mask = result.get("mask")
+    if mask is not None:
+        mk = np.asarray(mask, np.uint8)
+        if mk.shape != np.shape(cube_out):
+            raise ValueError(f"mask shape {mk.shape} != cube shape "
+                             f"{np.shape(cube_out)}")
+        mask_hdr = flux_header.copy()
+        for key in ("BUNIT", "SBCONV"):
+            mask_hdr.remove(key, ignore_missing=True, remove_all=True)
+        mask_hdr.remove("COMMENT", ignore_missing=True, remove_all=True)
+        for k, v, c in mask_header_cards(result.get("beta_max", 0.2),
+                                         result.get("min_cov", 0.5)):
+            mask_hdr[k] = (v, c)
+        mask_hdr.add_comment("Bit flags per voxel; 0 = good. Test with "
+                             "(MASK & 8) == 0 for 'usable'.")
+        hdus.append(fits.ImageHDU(mk, header=mask_hdr, name="MASK"))
+
     # ---- Provenance -------------------------------------------------------
     # Everything below mirrors save_map_to_fits, so a cube and a map built
     # from the same read carry the same audit trail. Until now none of it
@@ -675,8 +757,10 @@ def read_cube(
 
     Returns
     -------
-    dict with data, ivar, wave, wcs3d, wcs2d, bunit, header, pixel_area,
-    plane_slice (what was actually read).
+    dict with data, ivar, mask, wave, wcs3d, wcs2d, bunit, header,
+    pixel_area, plane_slice (what was actually read). mask is uint8 bit
+    flags for the same planes (constants.MASK_BITS), or None for a file
+    written before the MASK extension existed.
     """
     if units not in ("surface_brightness", "flux_per_pixel"):
         raise ValueError("units must be 'surface_brightness' or "
@@ -713,6 +797,10 @@ def read_cube(
         wave = wave_all[sl]
         ivar = (np.array(hdul["IVAR"].data[sl], dtype=np.float32)
                 if (with_ivar and "IVAR" in hdul) else None)
+        # Same slice as the flux, or a wave_range read would hand back the
+        # mask of the wrong planes. None for files from before MASK existed.
+        mask = (np.array(hdul["MASK"].data[sl], dtype=np.uint8)
+                if "MASK" in hdul else None)
 
         wcs3d = WCS(hdr)
         wcs2d = wcs3d.celestial if wcs3d.naxis >= 2 else None
@@ -751,8 +839,9 @@ def read_cube(
             ivar *= np.float32(fill) ** 2
         bunit = f"{bunit} (aperture-fill corrected)"
 
-    return dict(data=data, ivar=ivar, wave=wave, wcs3d=wcs3d, wcs2d=wcs2d,
-                bunit=bunit, header=hdr, pixel_area=area, plane_slice=sl)
+    return dict(data=data, ivar=ivar, mask=mask, wave=wave, wcs3d=wcs3d,
+                wcs2d=wcs2d, bunit=bunit, header=hdr, pixel_area=area,
+                plane_slice=sl)
 
 # ---------------------------------------------------------------------------
 # Command line interface

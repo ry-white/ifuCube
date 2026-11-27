@@ -85,3 +85,27 @@ __all__ = [
     "N_SCIENCE_FIBERS",
     "N_ALL_FIBERS",
 ]
+
+
+# --- Output pixel quality bits (the MASK extension) --------------------------
+#
+# One integer per output pixel (per plane, for cubes and multi-line maps).
+# Each flag is a power of two, so it owns one bit and any combination fits in
+# a single uint8; test a flag with `mask & MASK_BADFRAC`. Bits, not a single
+# good/bad boolean, so a later step can relax one cut and keep the others.
+
+#: Outside the IFU footprint, or no fibre's kernel reaches the pixel.
+MASK_NOCOV = 1
+#: coverage_norm below the build-time threshold (holes from missing fibres,
+#: the ragged edge). plotting.good_pixels re-cuts on coverage itself, so this
+#: bit records the build-time choice without overriding a stricter one later.
+MASK_LOWCOV = 2
+#: More than BETAMAX of the pixel's kernel weight came from bad inputs (a NaN
+#: or zero-ivar value in an otherwise good fibre: a cosmic ray, a bad column,
+#: a failed line fit). Per plane.
+MASK_BADFRAC = 4
+#: Any of the above. The one bit to test if you just want "skip it".
+MASK_DONOTUSE = 8
+
+MASK_BITS = {"NOCOV": MASK_NOCOV, "LOWCOV": MASK_LOWCOV,
+             "BADFRAC": MASK_BADFRAC, "DONOTUSE": MASK_DONOTUSE}

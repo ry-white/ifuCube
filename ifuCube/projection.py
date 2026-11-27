@@ -32,6 +32,8 @@ from astropy.wcs import WCS
 from .io_readers import FiberSet
 from .geometry import make_grid_from_points, fit_celestial_wcs
 from .kernels import build_projection_A
+from .constants import (MASK_NOCOV, MASK_LOWCOV, MASK_BADFRAC,
+                        MASK_DONOTUSE)
 
 
 def prepare_grid(
@@ -124,11 +126,27 @@ def prepare_grid(
     x = np.asarray(fibers.x_arcsec, float)
     y = np.asarray(fibers.y_arcsec, float)
 
+    # Which (fibre, plane) values are unusable. Computed BEFORE the scrub,
+    # because nan_to_num turns a NaN flux into 0.0 and the two become
+    # indistinguishable afterwards. A value is bad if its flux or ivar is
+    # not finite, or its ivar is not positive (no error = no information).
+    f_raw = np.asarray(fibers.flux)
+    iv_raw = np.asarray(fibers.ivar)
+    bad = ~np.isfinite(f_raw) | ~np.isfinite(iv_raw)
+    with np.errstate(invalid="ignore"):
+        bad |= ~(iv_raw > 0)
+
     if scrub:
         flux = np.nan_to_num(np.asarray(fibers.flux, dtype),
                              nan=0.0, posinf=0.0, neginf=0.0)
         ivar = np.nan_to_num(np.asarray(fibers.ivar, dtype),
                              nan=0.0, posinf=0.0, neginf=0.0)
+        # A bad value contributes nothing: zero flux AND zero ivar. Before,
+        # a NaN flux with a finite ivar was scrubbed to flux 0 with full
+        # weight -- a confident claim that the fibre saw no light -- and a
+        # finite flux with ivar 0 was deposited with no error to say so.
+        flux[bad] = 0.0
+        ivar[bad] = 0.0
     else:
         flux = np.asarray(fibers.flux, dtype)
         ivar = np.asarray(fibers.ivar, dtype)
@@ -172,9 +190,50 @@ def prepare_grid(
             y0_arcsec=yg[0],
         )
 
-    return dict(x=x, y=y, flux=flux, ivar=ivar, wave=wave,
+    return dict(x=x, y=y, flux=flux, ivar=ivar, wave=wave, bad=bad,
                 xg=xg, yg=yg, inside=inside, ny=ny, nx=nx,
                 A=A, wcs2d=wcs2d, K=int(flux.shape[0]))
+
+
+def spatial_mask_bits(coverage_norm, inside, min_cov: float = 0.5) -> np.ndarray:
+    """
+    The plane-independent MASK bits, (ny, nx) uint8: NOCOV and LOWCOV.
+
+    Kept separate from the per-plane BADFRAC bit so a cube never stores
+    L copies of something that does not change with wavelength; it is
+    OR-ed in by broadcasting.
+    """
+    cn = np.asarray(coverage_norm, float)
+    m = np.zeros(cn.shape, np.uint8)
+    nocov = ~np.asarray(inside, bool) | ~np.isfinite(cn) | (cn <= 0)
+    m[nocov] |= MASK_NOCOV
+    m[~nocov & (cn < min_cov)] |= MASK_LOWCOV
+    return m
+
+
+def make_mask(beta, coverage_norm, inside, beta_max: float = 0.2,
+              min_cov: float = 0.5) -> np.ndarray:
+    """
+    Full MASK from the bad-weight fraction and the coverage.
+
+    beta : (L, ny, nx) or (ny, nx), from kernels.bad_fraction.
+    Returns uint8 with the shape of beta. DONOTUSE = any other bit.
+    """
+    spatial = spatial_mask_bits(coverage_norm, inside, min_cov)
+    m = np.where(np.asarray(beta) > beta_max, MASK_BADFRAC, 0).astype(np.uint8)
+    m |= spatial                       # (ny, nx) broadcasts over planes
+    m[m != 0] |= MASK_DONOTUSE
+    return m
+
+
+def mask_header_cards(beta_max: float, min_cov: float):
+    """Header cards that make a MASK extension readable without the code."""
+    cards = [("MASKBITS", "NOCOV,LOWCOV,BADFRAC,DONOTUSE", "bit 0,1,2,3")]
+    for i, name in enumerate(("NOCOV", "LOWCOV", "BADFRAC", "DONOTUSE")):
+        cards.append((f"MASKB{i}", name, f"value {1 << i}"))
+    cards.append(("BETAMAX", float(beta_max), "BADFRAC if bad-weight frac >"))
+    cards.append(("MINCOV", float(min_cov), "LOWCOV if coverage_norm <"))
+    return cards
 
 
 def coverage_plateau(n_fibers: int, inside) -> float:

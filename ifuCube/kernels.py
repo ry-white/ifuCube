@@ -396,8 +396,20 @@ def ivar_through_A(
             f"A.shape[1] ({K_A}) must equal number of fibers ({K})"
         )
 
+    # A fibre value with ivar <= 0 carries no information, and its flux has
+    # been zeroed by prepare_grid, so it contributes NOTHING to the flux sum.
+    # It must contribute nothing to the variance sum either: var_in = 0.
+    #
+    # This used to be np.inf, which made the output an OR over the kernel --
+    # a single bad fibre-pixel holding 0.1% of a pixel's weight still sent
+    # Var_out to inf and that pixel's ivar to 0, for every pixel within ~3
+    # sigma of it. The flux there was still written (and biased low by the
+    # missing share), so the only trace was ivar = 0. How much of each pixel
+    # came from bad inputs is now measured directly by bad_fraction() and
+    # flagged in the MASK, which is the information the inf was standing in
+    # for. A pixel with NO good contributor still gets Var_out = 0 -> ivar 0.
     with np.errstate(divide="ignore", invalid="ignore"):
-        var_in = np.where(ivar_fib > 0, 1.0 / ivar_fib, np.inf)
+        var_in = np.where(ivar_fib > 0, 1.0 / ivar_fib, 0.0)
 
     A2 = A.multiply(A) # element wise square
     Var_out = A2 @ var_in # shape (P, L)
@@ -408,6 +420,55 @@ def ivar_through_A(
 
     ivar_cube = ivar_out.T.reshape(L, ny, nx)
     return ivar_cube
+
+def bad_fraction(
+    A: sparse.csr_matrix,
+    bad: np.ndarray,
+    coverage: np.ndarray,
+    ny: int,
+    nx: int,
+) -> np.ndarray:
+    """
+    Fraction of each output pixel's kernel weight that came from bad inputs.
+
+        beta(p, l) = sum_k A[p,k] * bad[k,l]  /  sum_k A[p,k]
+
+    The numerator is the weight pixel p received from fibres that were bad
+    at plane l; the denominator is all the weight it received, which is the
+    coverage. So beta = 0 when every contributor was good and 1 when every
+    contributor was bad, whatever the kernel width or pixel size.
+
+    Why it matters: the projection is a deposition, so a bad fibre deposits
+    nothing and the pixel's flux is short by about that fibre's share.
+    beta IS that share (for a locally smooth source), so it says both
+    whether to trust the pixel and roughly by how much it is low.
+
+    Parameters
+    ----------
+    bad : (K, L) bool
+        True where fibre k is unusable at plane l. prepare_grid returns it.
+    coverage : (ny, nx)
+        coverage_from_A(A, ny, nx).
+
+    Returns
+    -------
+    (L, ny, nx) float, 0 where coverage is 0 (those pixels are NOCOV anyway).
+    """
+    bad = np.asarray(bad, bool)
+    if bad.ndim == 1:
+        bad = bad[:, None]
+    K, L = bad.shape
+    P = ny * nx
+    if A.shape != (P, K):
+        raise ValueError(f"A.shape {A.shape} != (ny*nx, K) = {(P, K)}")
+    cov = np.asarray(coverage, float).reshape(P, 1)
+    if not bad.any():                       # the common case: skip the matmul
+        return np.zeros((L, ny, nx))
+    w_bad = A @ bad.astype(float)           # (P, L)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        beta = np.where(cov > 0, w_bad / cov, 0.0)
+    return beta.T.reshape(L, ny, nx)
+
 
 def coverage_from_A(A: sparse.csr_matrix, ny: int, nx: int) -> np.ndarray:
     """
