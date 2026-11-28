@@ -3,41 +3,27 @@
 """
 mosaic.py
 
-Mosaics 3D cubes or Emission line maps, 
-Can use ratio.py to create ratio mosaics 
+Mosaics 3D cubes or emission-line maps from several pointings onto one grid,
+with reproject. --auto-wcs builds an output WCS that encloses every input.
 
-using reproject.mosaicking.find_optimal_celestial_wcs to build an output WCS
-which encompasses all of the passed cubes/maps
-- accomplished with --auto-wcs in CLI 
+Inputs are surface brightness (every ifuCube product is), so overlapping
+pixels are simply averaged, IVAR-weighted by default. Masked voxels carry
+IVAR = 0 on disk, so they drop out of the average without any extra step.
+Files written before surface brightness became the stored unit are
+converted on the way in, with a warning.
 
-use --flux-per-pixel for these maps as they are integrated fluxes 
+    # Mosaic H-alpha maps, IVAR-weighted:
+    python -m ifuCube.mosaic \
+      --inputs lvmDAPMaps-00004123.fits lvmDAPMaps-00004124.fits \
+      --hdu FLUX --weights-hdu IVAR --output mosaic_orion.fits \
+      --mode map --auto-wcs --combine mean --reproject exact
 
-example run
+    # Mosaic cubes:
+    python -m ifuCube.mosaic \
+      --inputs cube_a.fits cube_b.fits --output mosaic_cube.fits \
+      --mode cube --auto-wcs
 
-# Mosaic Halpha maps (FLUX HDU) using IVAR weights, conserve integrated flux:
-python -m ifuCube.mosaic \
-  --inputs lvmDAPMaps-00004123.fits lvmDAPMaps-00004124.fits lvmDAPMaps-00004125.fits \
-  --hdu FLUX --weights-hdu IVAR \
-  --output mosaic_orion.fits \
-  --mode cube \
-  --auto-wcs \
-  --combine mean \
-  --reproject exact \
-  --flux-per-pixel
-
-# Mosaic cubes (FLUX HDU is 3D), weighted by IVAR, conserve integrated flux:
-python -m ifuCube.mosaic \
-  --inputs lvmCubeClean-00006657.fits lvmCubeClean-00020501.fits lvmCubeClean-00006588.fits lvmCubeClean-00020509.fits \
-  --hdu FLUX --weights-hdu IVAR \
-  --output mosaic_cube.fits \
-  --mode cube \
-  --auto-wcs
-  --combine mean \
-  --reproject exact \
-  --flux-per-pixel
-
-When mosaicing multi-line maps, use mode cube
-When mosaicing ratio maps do NOT use flux-per-pixel (dimensionless)
+Ratio maps mosaic the same way (they are dimensionless).
 """
 
 from __future__ import annotations
@@ -193,117 +179,63 @@ def _coadd_map_with_reproject(
     hdu_weights: Optional[str | int] = "IVAR",
     reproject_mode: str = "exact",
     combine: str = "mean",
-    flux_per_pixel: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Reproject + coadd 2D maps.
-    inputs can be:
-      - list of file paths
-      - list of (array2d, WCS) tuples (used internally for cube planes)
+    Reproject + coadd 2D maps. `inputs` are file paths, or (array2d, WCS)
+    tuples (used internally for cube planes) with `input_weights` alongside.
     """
     try:
         from reproject.mosaicking import reproject_and_coadd
     except Exception as e:
-        raise RuntimeError(
-            "This script expects reproject.\n"
-            "Install with: pip install reproject\n"
-            f"Import error: {e}"
-        )
+        raise RuntimeError("This script expects reproject.\n"
+                           "Install with: pip install reproject\n"
+                           f"Import error: {e}")
+    from ._fitsio import legacy_sb_factor
 
-    reproject_fn = _get_reproject_function(reproject_mode)
-    # _combine_function maps the name to a real callable, including the
-    # custom 'first'/'last' reducers that reproject does not know by name.
-    combine_fn = combine.lower()
-
-    # Normalize inputs into list[(array, wcs)]
     arr_wcs: List[Tuple[np.ndarray, WCS]] = []
-    tuple_inputs = False
-
-    for it in inputs:
+    w_list: Optional[List[np.ndarray]] = None
+    for i, it in enumerate(inputs):
         if isinstance(it, (tuple, list)) and len(it) == 2:
-            tuple_inputs = True
             data, w = it
-            arr_wcs.append((np.asarray(data, float), w.celestial if hasattr(w, "celestial") else w))
-        else:
-            data, hdr = _read_hdu(Path(it), hdu_in)
-            data = np.asarray(data, float)
-            if data.ndim == 3 and data.shape[0] == 1:
-                data = data[0]
-            w = WCS(hdr).celestial
-            arr_wcs.append((np.asarray(data, float), w))
+            arr_wcs.append((np.asarray(data, float),
+                            w.celestial if hasattr(w, "celestial") else w))
+            if input_weights is not None:
+                w_list = (w_list or []) + [np.asarray(input_weights[i], float)]
+            continue
+        data, hdr = _read_hdu(Path(it), hdu_in)
+        data = np.asarray(data, float)
+        if data.ndim == 3 and data.shape[0] == 1:
+            data = data[0]
+        f = legacy_sb_factor(hdr)
+        if f is not None:
+            data = data * f
+        arr_wcs.append((data, WCS(hdr).celestial))
+        if hdu_weights is not None:
+            iv = np.asarray(fits.getdata(Path(it), hdu_weights), float)
+            if iv.ndim == 3 and iv.shape[0] == 1:
+                iv = iv[0]
+            w_list = (w_list or []) + [iv / f ** 2 if f is not None else iv]
 
-    # Prepare weights for tuple-input case
-    w_list = None
-    if tuple_inputs:
-        if input_weights is not None:
-            if len(input_weights) != len(arr_wcs):
-                raise ValueError("input_weights length must match inputs length")
-            w_list = [np.asarray(wi, float) for wi in input_weights]
-    else:
-        # file-input case: let reproject_and_coadd read weights via hdu_weights
-        w_list = None
+    return reproject_and_coadd(
+        arr_wcs, output_projection=output_wcs, shape_out=shape_out,
+        input_weights=w_list, reproject_function=_get_reproject_function(reproject_mode),
+        combine_function=combine.lower())
 
-    # Flux-per-pixel conservation: convert to SB using pixel solid angle.
-    if flux_per_pixel:
-        out_area = _pixel_area_sr(output_wcs)
 
-        sb_inputs: List[Tuple[np.ndarray, WCS]] = []
-        sb_weights = [] if (tuple_inputs or (hdu_weights is not None)) else None
-
-        for i, (data, w) in enumerate(arr_wcs):
-            in_area = _pixel_area_sr(w)
-            sb = data / in_area
-            sb_inputs.append((sb, w))
-
-            if sb_weights is not None:
-                if tuple_inputs:
-                    iv = w_list[i] if w_list is not None else None
-                    if iv is None:
-                        raise ValueError("tuple inputs + flux_per_pixel requires input_weights")
-                else:
-                    iv = fits.getdata(Path(inputs[i]), hdu_weights)
-                    iv = np.asarray(iv, float)
-                    if iv.ndim == 3 and iv.shape[0] == 1:
-                        iv = iv[0]
-                # ivar transforms: ivar_sb = ivar_flux * area^2
-                sb_weights.append(np.asarray(iv, float) * (in_area ** 2))
-
-        sb_mosaic, footprint = reproject_and_coadd(
-            sb_inputs,
-            output_projection=output_wcs,
-            shape_out=shape_out,
-            input_weights=sb_weights,
-            reproject_function=reproject_fn,
-            combine_function=combine_fn,
-        )
-
-        flux_mosaic = sb_mosaic * out_area
-        return flux_mosaic, footprint
-
-    # Non flux-per-pixel path
-    if tuple_inputs:
-        mosaic, footprint = reproject_and_coadd(
-            arr_wcs,
-            output_projection=output_wcs,
-            shape_out=shape_out,
-            input_weights=w_list,
-            reproject_function=reproject_fn,
-            combine_function=combine_fn,
-        )
-        return mosaic, footprint
-
-    # File-input path
-    mosaic, footprint = reproject_and_coadd(
-        [str(p) for p in inputs],
-        output_projection=output_wcs,
-        shape_out=shape_out,
-        input_weights=None,
-        hdu_in=hdu_in,
-        hdu_weights=hdu_weights if hdu_weights is not None else None,
-        reproject_function=reproject_fn,
-        combine_function=combine_fn,
-    )
-    return mosaic, footprint
+def _output_header(out_wcs: WCS, sample_hdr) -> fits.Header:
+    """Output WCS plus the units of the inputs, so downstream code need not guess."""
+    hdr = out_wcs.to_header(relax=True)
+    from ._fitsio import legacy_sb_factor
+    import warnings as _w
+    with _w.catch_warnings():
+        _w.simplefilter("ignore")
+        legacy = legacy_sb_factor(sample_hdr) is not None
+    bunit = "flux/arcsec**2" if legacy else str(sample_hdr.get("BUNIT", "")).strip()
+    if bunit:
+        hdr["BUNIT"] = (bunit, "carried over from the inputs")
+    hdr["SBCONV"] = (bool(legacy or sample_hdr.get("SBCONV", False)),
+                     "T if values are surface brightness")
+    return hdr
 
 
 def _coadd_cube_plane_by_plane(
@@ -314,7 +246,6 @@ def _coadd_cube_plane_by_plane(
     weights_hdu: Optional[str | int] = "IVAR",
     reproject_mode: str = "exact",
     combine: str = "mean",
-    flux_per_pixel: bool = True,
 ) -> np.ndarray:
     """
     Mosaic a 3D cube by looping over wavelength index and mosaicing each 2D plane.
@@ -325,9 +256,11 @@ def _coadd_cube_plane_by_plane(
     if tdata.ndim != 3:
         raise ValueError("Expected a 3D cube in selected HDU")
 
+    from ._fitsio import legacy_sb_factor
     L = tdata.shape[0]
     ny, nx = shape_out_xy
     out = np.full((L, ny, nx), np.nan, dtype=float)
+    factors = {}
 
     for ell in range(L):
         plane_inputs = []
@@ -336,11 +269,13 @@ def _coadd_cube_plane_by_plane(
         for p in input_paths:
             data, hdr = _read_hdu(Path(p), hdu_in)
             w = WCS(hdr).celestial
-            plane_inputs.append((np.asarray(data[ell], float), w))
+            f = legacy_sb_factor(hdr) if ell == 0 else factors[p]
+            factors[p] = f
+            plane_inputs.append((np.asarray(data[ell], float) * (f or 1.0), w))
 
             if weights_hdu is not None:
                 wdat = fits.getdata(p, weights_hdu)
-                plane_weights.append(np.asarray(wdat[ell], float))
+                plane_weights.append(np.asarray(wdat[ell], float) / (f or 1.0) ** 2)
 
         m, _fp = _coadd_map_with_reproject(
             plane_inputs,
@@ -351,7 +286,6 @@ def _coadd_cube_plane_by_plane(
             hdu_weights=0,
             reproject_mode=reproject_mode,
             combine=combine,
-            flux_per_pixel=flux_per_pixel,
         )
         out[ell] = m
 
@@ -363,6 +297,7 @@ def _coadd_cube_plane_by_plane(
 # -----------------------------------------------------------------------------
 
 def main():
+    from ._fitsio import legacy_sb_factor
     ap = argparse.ArgumentParser()
     ap.add_argument("--inputs", nargs="+", required=True, help="Input FITS files (tiles)")
     ap.add_argument("--output", required=True, help="Output FITS path")
@@ -375,8 +310,6 @@ def main():
     ap.add_argument("--mode", choices=["auto", "map", "cube"], default="auto")
     ap.add_argument("--combine", choices=["mean", "sum", "first", "last", "min", "max"], default="mean")
     ap.add_argument("--reproject", choices=["exact", "interp"], default="exact")
-    ap.add_argument("--flux-per-pixel", action="store_true",
-                    help="Treat inputs as integrated flux per pixel; conserve total flux via area conversion")
 
     # Output grid control
     ap.add_argument("--template", default=None,
@@ -427,9 +360,8 @@ def main():
                 hdu_weights=weights_hdu,
                 reproject_mode=args.reproject,
                 combine=args.combine,
-                flux_per_pixel=args.flux_per_pixel,
             )
-            hdr_wcs = out_wcs_cel.to_header(relax=True)
+            hdr_wcs = _output_header(out_wcs_cel, _sample_hdr)
             hdul = fits.HDUList([
                 fits.PrimaryHDU(),
                 fits.ImageHDU(np.asarray(mosaic, float).astype("f4"), header=hdr_wcs, name="MOSAIC"),
@@ -456,6 +388,8 @@ def main():
                     for p in inputs:
                         d, hdr = _read_hdu(Path(p), args.hdu)
                         w = WCS(hdr).celestial
+                        f = legacy_sb_factor(hdr) or 1.0
+                        d = np.asarray(d, float) * f
 
                         # squeeze singleton maps, otherwise take plane k
                         if d.ndim == 3 and d.shape[0] == 1:
@@ -472,7 +406,7 @@ def main():
                                 iv2 = iv[0]
                             else:
                                 iv2 = iv[k]
-                            plane_weights.append(iv2)
+                            plane_weights.append(iv2 / f ** 2)
 
                     mk, fpk = _coadd_map_with_reproject(
                         plane_inputs,
@@ -483,13 +417,12 @@ def main():
                         hdu_weights=0,
                         reproject_mode=args.reproject,
                         combine=args.combine,
-                        flux_per_pixel=args.flux_per_pixel,
-                    )
+                            )
                     mos[k] = mk
                     fp[k] = fpk
 
                 # Write a 3D mosaic for multi-line maps
-                hdr_wcs = out_wcs_cel.to_header(relax=True)
+                hdr_wcs = _output_header(out_wcs_cel, _sample_hdr)
                 hdul = fits.HDUList([
                     fits.PrimaryHDU(),
                     fits.ImageHDU(mos.astype("f4"), header=hdr_wcs, name="MOSAIC"),
@@ -511,13 +444,14 @@ def main():
                 for p in inputs:
                     d, hdr = _read_hdu(Path(p), args.hdu)
                     w = WCS(hdr).celestial
-                    d2 = np.asarray(d[k], float) if d.ndim == 3 else np.asarray(d, float)
+                    f = legacy_sb_factor(hdr) or 1.0
+                    d2 = (np.asarray(d[k], float) if d.ndim == 3 else np.asarray(d, float)) * f
                     plane_inputs.append((d2, w))
 
                     if weights_hdu is not None:
                         iv = np.asarray(fits.getdata(p, weights_hdu), float)
                         iv2 = iv[k] if iv.ndim == 3 else iv
-                        plane_weights.append(iv2)
+                        plane_weights.append(iv2 / f ** 2)
 
                 mosaic, footprint = _coadd_map_with_reproject(
                     plane_inputs,
@@ -528,9 +462,8 @@ def main():
                     hdu_weights=0,
                     reproject_mode=args.reproject,
                     combine=args.combine,
-                    flux_per_pixel=args.flux_per_pixel,
-                )
-                hdr_wcs = out_wcs_cel.to_header(relax=True)
+                    )
+                hdr_wcs = _output_header(out_wcs_cel, _sample_hdr)
                 hdul = fits.HDUList([
                     fits.PrimaryHDU(),
                     fits.ImageHDU(np.asarray(mosaic, float).astype("f4"), header=hdr_wcs, name="MOSAIC"),
@@ -554,10 +487,9 @@ def main():
             weights_hdu=weights_hdu,
             reproject_mode=args.reproject,
             combine=args.combine,
-            flux_per_pixel=args.flux_per_pixel,
         )
 
-        hdr_wcs = out_wcs_cel.to_header(relax=True)
+        hdr_wcs = _output_header(out_wcs_cel, _sample_hdr)
         hdul = fits.HDUList([
             fits.PrimaryHDU(),
             fits.ImageHDU(cube_mosaic.astype("f4"), header=hdr_wcs, name="MOSAIC"),
