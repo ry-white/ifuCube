@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ifuCube"
 version = "0.1.0"
-description = "Flux-conserving cubes, emission-line maps and mosaics from fibre IFU data"
+description = "Surface-brightness cubes, emission-line maps and mosaics from fibre IFU data"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }

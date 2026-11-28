@@ -1,7 +1,7 @@
 """
 ifuCube
 -------
-Flux-conserving cubes, emission-line maps and mosaics from fibre IFU data.
+Surface-brightness cubes, emission-line maps and mosaics from fibre IFU data.
 
 Import the submodule you need:
 
@@ -26,7 +26,6 @@ __all__ = [
     "constants",
     "cube_build",
     "diagnostics",
-    "fill",
     "geometry",
     "healpix_build",
     "io_lvm",

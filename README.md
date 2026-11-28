@@ -1,79 +1,79 @@
 # ifuCube
 
-A Python pipeline that turns row-stacked fibre spectra into strictly flux-conserving data cubes and emission-line maps. It was written for the SDSS-V Local Volume Mapper, but nothing about the method is specific to LVM and it should work for any fibre IFU.
+A Python pipeline that turns row-stacked fiber spectra into surface-brightness data cubes and emission-line maps. It was written for the SDSS-V Local Volume Mapper, but nothing about the method is specific to LVM and it should work for any fiber IFU.
 
 ## How it works
 
-LVM observes with 1801 fibres of 35.3 arcsec diameter on a 37 arcsec hexagonal lattice. The fibres do not tile the sky — they cover about 83 per cent of it — and they are not on a rectangular grid, so turning fibre spectra into an image is a resampling problem.
+LVM observes with 1801 fibers of 35.3 arcsec diameter on a 37 arcsec hexagonal lattice. The fibers cover only about 83 per cent of the sky and are not on a rectangular grid, so turning fiber spectra into an image is a resampling problem.
 
-Each fibre's flux is spread over nearby pixels with a radial kernel, and all those weights are assembled into one sparse matrix that maps fibres to pixels. The matrix is normalised column by column, so the weights belonging to any single fibre sum to exactly one. That is the whole design, and everything else follows from it: a fibre's flux is shared out among pixels and none of it is lost, so summing the pixels of a region gives back the total flux in that region.
+Each fiber is given a Gaussian kernel, and the weights from every fiber to every nearby pixel go into one sparse matrix. By default each pixel's weights sum to one, so a pixel is a weighted average of the surface brightness of the fibers around it (each fiber's flux divided by its aperture area). The value in a pixel is therefore the sky surface brightness itself. A uniform sky comes back exactly, the gaps between fibers are interpolated rather than left dark, and there is no fill-factor correction to apply.
 
-This is a deposition, not an interpolation. The value in a pixel answers "how much flux was assigned here", not "what is the brightness at this point". Those are different questions, and the second one needs the other normalisation — dividing by the stored coverage map turns the deposition into a local weighted average. Both are available, because which one you want depends on the quantity. Flux adds up and must be deposited; velocity does not add up and must be averaged, which is why kinematic maps use a different operator built from the same matrix.
+The older normalization is still available with `norm="column"`. It spreads each fiber's flux over pixels so the cube's total equals the detected flux exactly, but it reads about 0.83 of the true brightness on smooth emission. Use it only if you need an exact flux budget.
+
+## Bad fibers and the mask
+
+Fibers the reduction rejected are left out, and the pixels around them become the average of the surviving neighbors. Bad values inside good fibers (a cosmic ray, a dead column, a failed line fit) are left out plane by plane, and the average is taken over the good fibers only.
+
+Because the result always looks like sky, the image alone does not show where data was missing. The coverage map does: it records how much real fiber weight reached each pixel, and it drops to about a quarter at the center of a missing fiber.
+
+A voxel is flagged in the `MASK` extension when less than half of its normal sampling was actually measured (`min_cov=0.5`), and its inverse variance is set to zero on disk. Any inverse-variance-weighted step, such as a fit, a mosaic or a HEALPix average, then skips it automatically. The flux value is kept so figures still look right. The header names each mask bit.
 
 ## Units and conventions
 
-Cubes and maps are both stored as surface brightness, in flux per square arcsecond, so the values on disk do not depend on the pixel size they happened to be built with. The flux-conserving quantity, flux per pixel, is what the builders produce in memory and what you sum for photometry; the savers convert on the way out and the readers give back whichever you ask for. Velocity and dispersion maps are intensive and are never area-converted. The headers record which case a file is, so nothing has to be guessed and no file is ever converted twice.
-
-Maps and cubes come out in the standard sky orientation, North up and East left.
-
-Two things are worth knowing before thresholding anything. The coverage map is a sum of kernel weights, not a fraction, and its typical value over the field is small — around 0.19 for 15 arcsec pixels — so cutting on a raw coverage value will mask the entire map. Use the normalised coverage instead, which is close to one across the well-sampled interior whatever the pixel size and kernel width. Separately, fibre apertures cover only part of the sky, so a surface brightness read off a map is a little below the true sky value by a constant factor. It cancels in every line ratio and in any comparison between LVM maps, and matters only in absolute units against another survey or a model.
+- Cubes and maps are surface brightness, in flux per square arcsecond, both in memory and on disk.
+- LVM spectra are rescaled on read to units of 10⁻¹⁷ erg s⁻¹ cm⁻² Å⁻¹, so the inverse variance fits in float32. `BUNIT` records this.
+- To get the flux in a region, sum surface brightness times the pixel area (`PIXAR_A2`).
+- Velocity and dispersion maps are averages too, with each fiber weighted by its velocity error, on the same grid.
+- Images come out North up, East left.
+- Neighboring pixels share fibers, so they are correlated. `NEFF` gives the effective number of fibers in each pixel; use the per-fiber catalogue for statistics.
 
 ## What is in the package
 
-Reading and representing the data:
+Reading the data:
 
-- **io_readers** — the FiberSet container that everything else speaks: fluxes, inverse variances, wavelengths, fibre positions, and a metadata dictionary for anything else you want to carry along.
-- **io_lvm** — readers for LVM reduced spectra and DAP files. These work out which fibres are science fibres and which are healthy from the file itself, so a map does not depend on an external fibre map that may have changed since the exposure. Every fibre in the input is recorded as kept or rejected, and the headers note which column supplied the decision.
-- **constants** — the instrument numbers, in one place so nothing else has to own them.
+- **io_readers**: the FiberSet container that everything else uses.
+- **io_lvm**: readers for LVM reduced spectra and DAP files. They decide which fibers are good science fibers from the file itself, and record every fiber as kept or rejected.
+- **constants**: instrument numbers and mask bits.
 
 Building:
 
-- **geometry** — the pixel grid, the inside-the-field mask, and the celestial WCS.
-- **kernels** — the projection matrix itself, the forward projection, the error propagation, and the effective number of fibres per pixel.
-- **projection** — the setup step both builders share, so it exists once rather than twice.
-- **cube_build** — three-dimensional cubes.
-- **mapcat_build** — emission-line maps, kinematic maps, and a per-fibre catalogue written alongside them.
-- **fill** — estimates the flux of a rejected fibre from its neighbours, for when a gap-free picture is wanted. It refuses to guess inside a large contiguous gap rather than inventing structure there, and flags every fibre it imputed so they can be excluded later.
+- **geometry**: the pixel grid, the footprint mask and the WCS.
+- **kernels**: the kernel weights, the two normalizations, and the effective number of fibers per pixel.
+- **projection**: the steps both builders share, including bad-value handling and the mask.
+- **cube_build**: 3D cubes.
+- **mapcat_build**: emission-line maps, kinematic maps, and a per-fiber catalogue.
 
 Afterwards:
 
-- **ratio** — line-ratio maps with propagated errors.
-- **regions** — pick fibres out by circle or polygon and coadd their spectra.
-- **mosaic** — combine overlapping pointings onto a common grid.
-- **healpix_build** — move maps and cubes onto a HEALPix grid, and merge and plot the results.
-- **diagnostics** — a validation suite to run on anything the builders produce. It checks that no flux was lost, that the operator and its adjoint agree, and that every fibre's weights sum to one.
-- **plotting** — quick-look figures for maps, cubes and fibre catalogues.
+- **ratio**: line-ratio maps with propagated errors.
+- **regions**: select fibers by circle or polygon and coadd their spectra.
+- **mosaic**: combine overlapping pointings onto one grid.
+- **healpix_build**: move maps and cubes onto HEALPix, merge them, and plot the results.
+- **diagnostics**: checks for anything the builders produce. They confirm that a uniform sky comes back exactly, that the operator and its adjoint agree, that no fiber was lost, and that every flagged voxel has zero inverse variance. They also report the flux budget.
+- **plotting**: quick-look figures for maps, cubes and fiber catalogues.
 
 The two builders can also be run from the command line.
 
 ## Layout
 
-The package itself lives in the `ifuCube` directory. A worked tutorial on the
-Helix Nebula, from downloading the data through to coverage-corrected
-photometry, is in `notebooks`. It runs on the public LVM preview released with
-SDSS DR20, and its second section fetches the data for you, so there is nothing
-to arrange beforehand.
+The package is in `ifuCube`. A worked tutorial on the Helix Nebula, from downloading the data through maps, line ratios, kinematics and a cube, is in `notebooks`. It uses the public LVM data released with SDSS DR20 and downloads it for you.
 
 ## Installing
 
-Clone the repository and, from its root, install it in editable mode with
-`pip install -e .` — after that the package imports from anywhere, and changes
-to the source take effect without reinstalling. The optional dependency groups
-below can be added with `pip install -e ".[all]"`.
+Clone the repository and run `pip install -e .` from its root. The package then imports from anywhere, and changes to the source take effect without reinstalling. Use `pip install -e ".[all]"` to add the optional dependencies.
 
 ## Requirements
 
-NumPy, SciPy and Astropy are needed. Reading LVM files additionally needs polars and PyYAML, and reading DAP files in particular needs the LVM DAP package, which is not on PyPI — install it with `pip install --no-deps git+https://github.com/sdss/lvmdap.git`. Use `--no-deps`, because it pins an exact older matplotlib and pulls a long chain of fitting libraries the file reader does not use. Nothing else in the package needs it: reduced spectra, building, filling, diagnostics and plotting all work without it. Plotting needs matplotlib, the HEALPix step needs astropy-healpix, and mosaicking needs reproject. All of these are imported only where they are used, so a machine that just builds cubes and writes FITS does not need a plotting stack.
+NumPy, SciPy and Astropy are required. Reading LVM files also needs polars and PyYAML. Reading DAP files needs the LVM DAP package, which is not on PyPI; install it with `pip install --no-deps git+https://github.com/sdss/lvmdap.git`. The `--no-deps` matters, because it otherwise pins an old matplotlib and installs fitting libraries the reader does not use. Plotting needs matplotlib, the HEALPix step needs astropy-healpix, and mosaicking needs reproject. Each is imported only where it is used.
 
 ## Known issues
 
-A footprint centroid is computed as a plain mean of longitudes in the HEALPix crossmatch, which is wrong for a field straddling RA = 0. The mosaic coadd reopens every input file once per wavelength plane, which is far more reads than necessary and worth fixing before running a large mosaic.
+- The HEALPix crossmatch takes a plain mean of longitudes for a footprint's center, which is wrong for a field that crosses RA = 0.
+- The mosaic coadd reopens every input file once per wavelength plane, which is slow for large mosaics.
 
 ## Licence
 
-MIT, so you are free to use, modify and redistribute it, including in your own
-pipeline. If it is useful in published work, `CITATION.cff` gives a citation and
-GitHub's "Cite this repository" button will format it for you.
+MIT. If you use it in published work, `CITATION.cff` gives a citation, and GitHub's "Cite this repository" button formats it for you.
 
 ## Reference
 

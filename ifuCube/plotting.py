@@ -51,16 +51,18 @@ def good_pixels(result: Dict[str, Any], min_coverage: float = 0.5,
     """
     The mask you actually want: inside the footprint AND well sampled.
 
-    Pass `min_coverage` as a fraction of the coverage PLATEAU, not as a raw
-    coverage value. Raw `coverage` is the row sum of the projection matrix;
-    because the columns of A sum to 1, sum_p coverage(p) == K exactly, so its
-    mean over the footprint is K/N_inside -- about 0.19 for 15" pixels, not
-    ~1. A cut like `coverage > 0.3` therefore masks the entire map, and the
-    value at which it starts to bite moves with both the kernel width and the
-    pixel size.
+    `min_coverage` is a fraction of the coverage PLATEAU -- the raw kernel
+    weight a pixel receives in a fully sampled interior (COVPLATE in the
+    header; see projection.coverage_plateau). coverage_norm = coverage /
+    plateau is ~1 inside, ~0.25 at the centre of a fibre the reduction
+    removed, and falls to 0 at the edge, at any pixel size and kernel width.
+    min_coverage=0.5 means "at least half the normal sampling".
 
-    This function divides by the plateau for you, so min_coverage=0.5 means
-    "half the typical interior sampling" at any pixel size and any FWHM.
+    Under row normalization a missing fibre does not show up as a dark spot
+    -- its pixels are interpolated from the neighbours and look like sky --
+    so this cut, not the image, is what tells you a pixel was not measured.
+    The same cut was applied at build time (MINCOV), where it also set IVAR
+    to 0; this function lets a figure use a stricter one.
 
     Parameters
     ----------
@@ -193,9 +195,8 @@ def show_map(data, wcs=None, ax=None, label="", title=None, pct=(1, 99.5),
         warns if they are more than 1% of the field.
     mask : (ny, nx) bool array, optional
         True where the pixel should be SHOWN. Build it with good_pixels(),
-        not by thresholding raw coverage -- `coverage > 0.3` masks
-        everything, because the mean of coverage is K/N_inside (~0.19 at
-        15"), not ~1.
+        which thresholds coverage as a fraction of its interior plateau;
+        raw coverage has no fixed scale.
     footprint : (ny, nx) bool array, optional
         Outline this region. Pass result["inside"] whenever `mask` has
         removed pixels for a quality reason: without the outline a reader
@@ -243,8 +244,8 @@ def show_map(data, wcs=None, ax=None, label="", title=None, pct=(1, 99.5),
     if finite.size == 0:
         raise ValueError(
             "nothing finite to plot. If you passed a mask, this is usually a "
-            "raw-coverage threshold: use good_pixels(result, 0.5) instead of "
-            "result['coverage'] > 0.3.")
+            "raw-coverage threshold: use good_pixels(result, 0.5), which "
+            "divides by the coverage plateau, instead of result['coverage'] > x.")
 
     if stretch is None:
         stretch = "log" if log else "linear"
@@ -379,7 +380,7 @@ def show_planes(cube, names=None, wcs=None, ncols=3, label="",
 
 def show_wave(src, waves, width: float = 0.0, combine: str = "mean",
               ncols: int = 3, label: Optional[str] = None, hdu: str = "FLUX",
-              units: str = "surface_brightness", mask=None, **kw):
+              mask=None, **kw):
     """
     Plot one or more wavelengths out of a cube (or named lines out of a map).
 
@@ -446,7 +447,7 @@ def show_wave(src, waves, width: float = 0.0, combine: str = "mean",
                 # Read only the window: this is why passing a path beats
                 # loading the whole cube first.
                 half = max(width / 2.0, 1e-6)
-                r = read_cube(src, units=units, hdu=hdu,
+                r = read_cube(src, hdu=hdu,
                               wave_range=(w - half - 5.0, w + half + 5.0),
                               with_ivar=False)
                 wsub = np.asarray(r["wave"], float)
@@ -459,7 +460,7 @@ def show_wave(src, waves, width: float = 0.0, combine: str = "mean",
                 wcs2d, bunit = r.get("wcs2d"), r.get("bunit", "")
         else:
             from .mapcat_build import read_map
-            m = read_map(src, units=units, hdu=hdu)
+            m = read_map(src, hdu=hdu)
             d = np.asarray(m["data"], float)
             if d.ndim == 2:
                 d = d[None, ...]

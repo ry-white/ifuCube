@@ -233,10 +233,8 @@ def pixel_area_arcsec2(wcs2d: WCS) -> float:
     """
     Solid angle of one pixel, in square arcseconds, from a celestial WCS.
 
-    Used to convert between the two normalization conventions:
-
-        surface brightness = flux_per_pixel / pixel_area
-        flux_per_pixel     = surface_brightness * pixel_area
+    Multiply a surface brightness by this to get the flux in one pixel
+    (e.g. for aperture photometry: sum over pixels of SB * pixel area).
 
     Taken from the WCS (via the CD/PC matrix) rather than from a stored
     pixel-size keyword, so it stays correct for a rotated or slightly

@@ -74,11 +74,9 @@ rather than raising, so a release that fits flux but not kinematics for some
 line still works.
 
 These are catalog columns only -- they are deliberately NOT projected into
-map planes. A velocity is an intensity-like quantity, so the flux-conserving
-projection in kernels.py is the wrong operator for it; summing velocity over
-pixels is meaningless. To make a velocity map, divide the projected result by
-the coverage map (see kernels.coverage_from_A) to get a weighted average
-instead. Keeping kinematics per-fiber sidesteps the question entirely.
+map planes by build_map. A velocity is intensive and needs its own weights
+(the inverse variance of each fibre's velocity); build_kinematic_map in
+mapcat_build.py makes velocity maps on the same grid from this catalogue.
 """
 
 from __future__ import annotations
@@ -95,6 +93,7 @@ import polars as pl
 
 from .geometry import radec_to_tangent_arcsec
 from .io_readers import FiberSet
+from .constants import LVM_FLUX_UNIT, LVM_FLUX_UNIT_STR
 
 
 def read_DAP_file(dap_path, verbose: bool = False):
@@ -126,7 +125,7 @@ def read_DAP_file(dap_path, verbose: bool = False):
             "itself, so numpy, scipy, astropy, matplotlib and packaging are "
             "enough.\n\n"
             "Nothing else in ifuCube requires lvmdap: read_lvm_sframe, the "
-            "builders, fill, diagnostics and plotting all work without it."
+            "builders, diagnostics and plotting all work without it."
         ) from exc
     return _read(dap_path, verbose=verbose) if verbose else _read(dap_path)
 
@@ -975,10 +974,11 @@ def _drop_nonfinite(flux, ivar, ra, dec, fiberid, label="fibers"):
 
     Worth doing at read time rather than patching later: the projection is a
     matrix multiply, so one NaN flux propagates to every pixel in that
-    fiber's kernel support. Zeroing it instead (np.nan_to_num) stops the NaN
-    spreading but leaves the fiber holding kernel weight while contributing
-    no light, which shows up as a local flux deficit. Removing it from the
-    FiberSet keeps it out of A altogether.
+    fiber's kernel support. A fibre with no finite value at all carries no
+    information, so it is removed from the FiberSet and never enters the
+    operator; the pixels around it are then flagged by their low coverage.
+    Fibres with only SOME bad planes are kept, and handled plane by plane
+    (projection.py).
     """
     keep = _finite_rows(flux, ivar, ra, dec)
     n_bad = int((~keep).sum())
@@ -1081,6 +1081,7 @@ def read_lvm_sframe(
     with fits.open(sframe_path) as hdul:
         flux = np.asarray(hdul["FLUX"].data)
         ivar = np.asarray(hdul["IVAR"].data)
+        flux_bunit = str(hdul["FLUX"].header.get("BUNIT", "")).strip()
         wave = np.asarray(hdul["WAVE"].data).astype("float32")
         slitmap = hdul["SLITMAP"].data
         slit_cols = [str(c) for c in slitmap.columns.names]
@@ -1149,6 +1150,10 @@ def read_lvm_sframe(
             label="SFrame fibers")
 
     x_arcsec, y_arcsec = radec_to_tangent_arcsec(ra, dec)
+    flux, ivar, bunit, scale = _rescale_lvm_flux(flux, ivar, flux_bunit)
+    if verbose and scale != 1.0:
+        print(f"[units] FLUX rescaled from {flux_bunit or 'erg/s/cm2/A (assumed)'} "
+              f"to {bunit}")
 
     return FiberSet(
         flux=flux,
@@ -1157,8 +1162,32 @@ def read_lvm_sframe(
         x_arcsec=x_arcsec,
         y_arcsec=y_arcsec,
         meta=dict(ra_deg=ra, dec_deg=dec, fiberid=fid,
-                  fibermask=fibermask, mask_info=mask_info)
+                  fibermask=fibermask, mask_info=mask_info,
+                  bunit=bunit, flux_scale=scale)
     )
+
+
+def _rescale_lvm_flux(flux, ivar, bunit_in: str):
+    """
+    Put LVM spectra in units of 1e-17 erg/s/cm2/A, so that a float32 cube can
+    hold their surface-brightness inverse variance.
+
+    In cgs, a per-fibre flux of ~1e-17 becomes ~1e-20 per arcsec**2 once
+    divided by the 978 arcsec**2 aperture, with an inverse variance ~1e40 --
+    past the float32 maximum of 3.4e38. Scaling the (K, L) fibre array here,
+    once, is ~20x cheaper than scaling the (L, ny, nx) cube, and every
+    product then records the scaled unit in BUNIT.
+
+    A BUNIT that already carries an explicit scale (1e-17, 10^-16, ...) is
+    left alone. An absent BUNIT is taken to be the LVM DRP's cgs.
+    """
+    b = bunit_in.lower().replace(" ", "")
+    if any(t in b for t in ("1e-", "10^", "10**")):
+        return flux, ivar, bunit_in, 1.0
+    s = 1.0 / LVM_FLUX_UNIT
+    flux = np.asarray(flux, float) * s
+    ivar = np.asarray(ivar, float) / s**2
+    return flux, ivar, LVM_FLUX_UNIT_STR, s
 
 
 def read_dap_multi(

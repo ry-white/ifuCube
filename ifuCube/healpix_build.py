@@ -213,7 +213,6 @@ def wcs_fits_to_healpix_table(
     nested: bool = True,
     coord_system_out: str = "icrs",
     extra_header: Optional[dict] = None,
-    to_surface_brightness: bool = True,
     cell_mean: str = "equal",
 ) -> None:
     """
@@ -222,35 +221,15 @@ def wcs_fits_to_healpix_table(
     FITS table (explicit pixel indexing -- only covered pixels are stored,
     since an IFU footprint covers a tiny fraction of the sky).
 
-    Units: why `to_surface_brightness` defaults to True
-    ---------------------------------------------------
-    The maps this package builds are flux-conserving, so a map pixel value is
-    an *amount of flux per tangent-plane pixel* and is proportional to that
-    pixel's solid angle -- halve the pixel size and every value drops by four
-    while the total stays fixed. This function then combines map pixels with a
-    (weighted) *mean* per HEALPix pixel. Averaging a per-pixel amount without
-    dividing by the pixel area makes the output silently proportional to
-    whatever PIXEL_SIZE_ARCSEC the map happened to be built with: rebuild at
-    2 arcsec instead of 15 and every value in the merged table changes by a
-    factor of ~56, with nothing in the file recording why. Two such tables
-    cannot be compared or merged even though NSIDE/ORDERING/COORDSYS agree.
-
-    So by default the input plane is divided by its pixel solid angle before
-    binning, turning it into a surface brightness (flux per arcsec**2) that
-    does not depend on the map's pixel size. Weights transform with the square
-    of the same factor: dividing a quantity by a constant divides its variance
-    by the square, hence multiplies its inverse variance by the square. The
-    output header records BUNIT accordingly.
-
-    (mosaic.py already does the equivalent for reprojection, as a
-    divide-by-in-area / reproject / multiply-by-out-area sandwich. Here only
-    the first half applies, because the point is to *stay* in a pixel-size
-    independent quantity rather than land back on another grid's pixels.)
-
-    Set to_surface_brightness=False for input that is already intensive --
-    a ratio map, an equivalent width, a velocity field -- where dividing by
-    an area would be wrong. If the input HDU's BUNIT looks dimensionless or
-    ratio-like, the conversion is skipped automatically with a printed note.
+    Units
+    -----
+    Every ifuCube product is already intensive -- surface brightness for
+    flux maps and cubes, km/s or a ratio for the rest -- so values are
+    averaged per HEALPix cell as they are, with no area conversion, and
+    BUNIT is carried over. Masked voxels have IVAR = 0 on disk and are
+    therefore excluded whenever weights_hdu is given. A file written before
+    surface brightness became the stored unit (BUNIT 'flux/pixel') is
+    converted on the way in, with a warning.
 
     If the input HDU is 3D (e.g. a multi-line map or a spectral cube),
     every plane along axis 0 is binned separately and stored as columns
@@ -289,51 +268,16 @@ def wcs_fits_to_healpix_table(
         wcs2d = WCS(in_hdr).celestial
         wdata = np.asarray(hdul[weights_hdu].data, float) if weights_hdu is not None else None
 
-    # --- units: convert flux-per-pixel to surface brightness -------------
-    # See the docstring. Without this the output depends on the map's
-    # PIXEL_SIZE_ARCSEC squared.
-    bunit_in = str(in_hdr.get("BUNIT", "")).strip()
-    bunit_out = bunit_in or "unknown"
-    pix_area = None
-    intensive = bunit_in.lower() in ("", "ratio", "dimensionless", "1",
-                                     "km/s", "angstrom", "arcsec")
-    # Already surface brightness? save_map_to_fits and save_cube_to_fits
-    # both write SBCONV=T when they have divided by the pixel area, and
-    # maps now do so by default. Without this check the conversion below
-    # would run AGAIN on such a file -- a silent factor of PIXAR_A2 (81x at
-    # 9" pixels) and a BUNIT of flux/arcsec**2/arcsec**2. The BUNIT test is
-    # a fallback for files written by something that set the unit but not
-    # the flag.
-    already_sb = (bool(in_hdr.get("SBCONV", False))
-                  or "/arcsec**2" in bunit_in.lower().replace(" ", ""))
-    if to_surface_brightness and already_sb:
-        print(f"[note] input is already surface brightness "
-              f"(BUNIT={bunit_in!r}, SBCONV={in_hdr.get('SBCONV', 'absent')}); "
-              f"not converting again")
-        intensive = True
-    if to_surface_brightness and intensive and bunit_in:
-        if not already_sb:
-            print(f"[note] BUNIT={bunit_in!r} looks intensive; skipping the "
-                  f"surface-brightness conversion")
-    elif to_surface_brightness:
-        from astropy.wcs.utils import proj_plane_pixel_area
-        pix_area = float(proj_plane_pixel_area(wcs2d)) * 3600.0 ** 2  # arcsec^2
-        if not np.isfinite(pix_area) or pix_area <= 0:
-            raise ValueError(
-                f"could not determine a sensible pixel area from the WCS of "
-                f"HDU {hdu!r} (got {pix_area}); pass to_surface_brightness=False "
-                "if this input is already intensive"
-            )
-        data = data / pix_area
+    # --- units -----------------------------------------------------------
+    from ._fitsio import legacy_sb_factor
+    f = legacy_sb_factor(in_hdr)
+    if f is not None:
+        data = data * f
         if wdata is not None:
-            # flux -> flux/area divides the variance by area**2, so the
-            # inverse variance is multiplied by area**2.
-            wdata = wdata * (pix_area ** 2)
-        bunit_out = f"{bunit_in or 'flux'}/arcsec**2".replace("/pixel/", "/")
-        if bunit_in == "flux/pixel":
-            bunit_out = "flux/arcsec**2"
-        print(f"[ok] converted to surface brightness: divided by "
-              f"{pix_area:.4f} arcsec^2/pixel -> BUNIT={bunit_out}")
+            wdata = wdata / f ** 2
+    bunit_out = "flux/arcsec**2" if f is not None else (
+        str(in_hdr.get("BUNIT", "")).strip() or "unknown")
+    is_sb = f is not None or bool(in_hdr.get("SBCONV", False))
 
     if data.ndim == 2:
         planes = [data]
@@ -380,10 +324,7 @@ def wcs_fits_to_healpix_table(
     # converted them or the input already was. Downstream code keys off this
     # to decide whether an area conversion is still owed, so it must describe
     # the values, not this function's actions.
-    primary.header["SBCONV"] = (bool(pix_area is not None or already_sb),
-                                "T if divided by input pixel area")
-    if pix_area is not None:
-        primary.header["PIXAR_A2"] = (pix_area, "input map pixel area [arcsec**2]")
+    primary.header["SBCONV"] = (bool(is_sb), "T if VALUE is surface brightness")
     primary.header["CELLMEAN"] = (cell_mean, "how map pixels were combined per cell")
     if extra_header:
         for k, v in extra_header.items():
@@ -555,8 +496,7 @@ def merge_healpix_tables(
                 if this_bunit != bunit:
                     raise ValueError(
                         f"{path}: BUNIT mismatch ({this_bunit!r} vs {bunit!r}). "
-                        "All input tables must share the same units; rebuild "
-                        "them with the same to_surface_brightness setting."
+                        "All input tables must share the same units."
                     )
 
             pix = tbl["PIXEL"].astype(np.int64)
